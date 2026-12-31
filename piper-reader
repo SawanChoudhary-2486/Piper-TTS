@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+# ╔═══════════════════════════════════════════════════════╗
+# ║           PIPER TTS READER  v1.0                      ║
+# ║                                                       ║
+# ╚═══════════════════════════════════════════════════════╝
+
+MODELS_DIR="$HOME/.local/share/piper"
+AUDIO_DEVICE="pulse"
+SAMPLE_RATE="22050"
+
+# ── Colors ──────────────────────────────────────────────
+RED='\033[0;31m'
+GRN='\033[0;32m'
+YLW='\033[1;33m'
+BLU='\033[0;34m'
+CYN='\033[0;36m'
+MAG='\033[0;35m'
+WHT='\033[1;37m'
+DIM='\033[2m'
+RST='\033[0m'
+BOLD='\033[1m'
+
+# ── Helpers ──────────────────────────────────────────────
+banner() {
+  echo ""
+  echo -e "${CYN}${BOLD}╔══════════════════════════════════════════╗${RST}"
+  echo -e "${CYN}${BOLD}║${RST}  ${MAG}${BOLD}🎙  PIPER TTS READER${RST}                    ${CYN}${BOLD}║${RST}"
+  echo -e "${CYN}${BOLD}║${RST}  ${DIM}Local • Offline • Unlimited${RST}              ${CYN}${BOLD}║${RST}"
+  echo -e "${CYN}${BOLD}╚══════════════════════════════════════════╝${RST}"
+  echo ""
+}
+
+info()    { echo -e "  ${BLU}ℹ${RST}  $1"; }
+success() { echo -e "  ${GRN}✔${RST}  $1"; }
+warn()    { echo -e "  ${YLW}⚠${RST}  $1"; }
+error()   { echo -e "  ${RED}✖${RST}  $1"; }
+prompt()  { echo -ne "  ${YLW}▶${RST}  $1"; }
+
+# ── Check dependencies ────────────────────────────────────
+check_deps() {
+  local missing=()
+  command -v piper      &>/dev/null || missing+=("piper (pip install piper-tts)")
+  command -v aplay      &>/dev/null || missing+=("aplay (sudo apt install alsa-utils)")
+  command -v pdftotext  &>/dev/null || missing+=("pdftotext (sudo apt install poppler-utils)")
+
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    error "Missing dependencies:"
+    for m in "${missing[@]}"; do
+      echo -e "       ${DIM}→ $m${RST}"
+    done
+    echo ""
+    exit 1
+  fi
+}
+
+# ── Scan for installed voice models ──────────────────────
+get_voices() {
+  mapfile -t VOICES < <(find "$MODELS_DIR" -name "*.onnx" 2>/dev/null | sort)
+}
+
+# ── Voice selection menu ──────────────────────────────────
+select_voice() {
+  get_voices
+
+  if [[ ${#VOICES[@]} -eq 0 ]]; then
+    error "No voice models found in $MODELS_DIR"
+    info  "Download one with:"
+    echo  ""
+    echo  "    mkdir -p $MODELS_DIR && cd $MODELS_DIR"
+    echo  "    wget 'https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/amy/medium/en_US-amy-medium.onnx?download=true' -O en_US-amy-medium.onnx"
+    echo  "    wget 'https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/amy/medium/en_US-amy-medium.onnx.json?download=true' -O en_US-amy-medium.onnx.json"
+    echo  ""
+    exit 1
+  fi
+
+  echo -e "  ${BOLD}${WHT}Available Voices:${RST}"
+  echo ""
+  for i in "${!VOICES[@]}"; do
+    local name
+    name=$(basename "${VOICES[$i]}" .onnx)
+    echo -e "    ${CYN}[$((i+1))]${RST}  $name"
+  done
+  echo ""
+
+  local choice
+  while true; do
+    prompt "Select voice [1-${#VOICES[@]}]: "
+    read -r choice
+    if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#VOICES[@]} )); then
+      SELECTED_VOICE="${VOICES[$((choice-1))]}"
+      success "Voice: $(basename "$SELECTED_VOICE" .onnx)"
+      break
+    else
+      warn "Invalid choice. Enter a number between 1 and ${#VOICES[@]}"
+    fi
+  done
+}
+
+# ── Speed selection ───────────────────────────────────────
+select_speed() {
+  echo ""
+  echo -e "  ${BOLD}${WHT}Playback Speed:${RST}"
+  echo ""
+  echo -e "    ${CYN}[1]${RST}  0.75x  ${DIM}(slow)${RST}"
+  echo -e "    ${CYN}[2]${RST}  1.00x  ${DIM}(normal)${RST}"
+  echo -e "    ${CYN}[3]${RST}  1.25x  ${DIM}(fast)${RST}"
+  echo -e "    ${CYN}[4]${RST}  1.50x  ${DIM}(faster)${RST}"
+  echo -e "    ${CYN}[5]${RST}  1.75x  ${DIM}(very fast)${RST}"
+  echo -e "    ${CYN}[6]${RST}  Custom"
+  echo ""
+
+  local choice
+  while true; do
+    prompt "Select speed [1-6, default=2]: "
+    read -r choice
+    choice="${choice:-2}"
+    case "$choice" in
+      1) LENGTH_SCALE="1.33"; break ;;  # slower = higher length_scale
+      2) LENGTH_SCALE="1.00"; break ;;
+      3) LENGTH_SCALE="0.80"; break ;;
+      4) LENGTH_SCALE="0.67"; break ;;
+      5) LENGTH_SCALE="0.57"; break ;;
+      6)
+        prompt "Enter length_scale (0.5=fast, 1.0=normal, 1.5=slow): "
+        read -r LENGTH_SCALE
+        if [[ "$LENGTH_SCALE" =~ ^[0-9]*\.?[0-9]+$ ]]; then
+          break
+        else
+          warn "Enter a valid number like 0.8 or 1.2"
+        fi
+        ;;
+      *) warn "Enter a number between 1 and 6" ;;
+    esac
+  done
+  success "Speed set (length_scale=$LENGTH_SCALE)"
+}
+
+# ── Input source selection ────────────────────────────────
+select_input() {
+  echo ""
+  echo -e "  ${BOLD}${WHT}Input Source:${RST}"
+  echo ""
+  echo -e "    ${CYN}[1]${RST}  PDF file"
+  echo -e "    ${CYN}[2]${RST}  Text file (.txt, .md, etc.)"
+  echo -e "    ${CYN}[3]${RST}  Type / paste text directly"
+  echo ""
+
+  local choice
+  while true; do
+    prompt "Select input [1-3]: "
+    read -r choice
+    case "$choice" in
+      1)
+        prompt "Path to PDF: "
+        read -r INPUT_FILE
+        INPUT_FILE="${INPUT_FILE/#\~/$HOME}"
+        if [[ ! -f "$INPUT_FILE" ]]; then
+          error "File not found: $INPUT_FILE"
+        else
+          INPUT_TYPE="pdf"
+          success "PDF: $(basename "$INPUT_FILE")"
+          break
+        fi
+        ;;
+      2)
+        prompt "Path to text file: "
+        read -r INPUT_FILE
+        INPUT_FILE="${INPUT_FILE/#\~/$HOME}"
+        if [[ ! -f "$INPUT_FILE" ]]; then
+          error "File not found: $INPUT_FILE"
+        else
+          INPUT_TYPE="text"
+          success "File: $(basename "$INPUT_FILE")"
+          break
+        fi
+        ;;
+      3)
+        echo ""
+        echo -e "  ${DIM}Paste or type your text below."
+        echo -e "  When done, press Enter then Ctrl+D${RST}"
+        echo ""
+        INPUT_TEXT=$(cat)
+        INPUT_TYPE="direct"
+        success "Text input received (${#INPUT_TEXT} chars)"
+        break
+        ;;
+      *) warn "Enter 1, 2, or 3" ;;
+    esac
+  done
+}
+
+# ── Page range selection (PDF only) ──────────────────────
+select_pages() {
+  if [[ "$INPUT_TYPE" != "pdf" ]]; then return; fi
+
+  echo ""
+  echo -e "  ${BOLD}${WHT}Page Range:${RST} ${DIM}(leave blank for entire PDF)${RST}"
+  echo ""
+  prompt "Start page [Enter for 1]: "
+  read -r START_PAGE
+  prompt "End page   [Enter for last]: "
+  read -r END_PAGE
+
+  if [[ -n "$START_PAGE" || -n "$END_PAGE" ]]; then
+    PAGE_ARGS=""
+    [[ -n "$START_PAGE" ]] && PAGE_ARGS="$PAGE_ARGS -f $START_PAGE"
+    [[ -n "$END_PAGE"   ]] && PAGE_ARGS="$PAGE_ARGS -l $END_PAGE"
+    success "Pages: ${START_PAGE:-1} → ${END_PAGE:-last}"
+  else
+    PAGE_ARGS=""
+    success "Reading entire PDF"
+  fi
+}
+
+# ── Speak ─────────────────────────────────────────────────
+speak() {
+  echo ""
+  echo -e "  ${CYN}${BOLD}─────────────────────────────────────────${RST}"
+  echo -e "  ${GRN}${BOLD}▶  Starting playback...${RST}"
+  echo -e "  ${DIM}Press Ctrl+C to stop${RST}"
+  echo -e "  ${CYN}${BOLD}─────────────────────────────────────────${RST}"
+  echo ""
+
+  local piper_cmd="piper -m \"$SELECTED_VOICE\" --length-scale $LENGTH_SCALE --output-raw"
+  local aplay_cmd="aplay -D $AUDIO_DEVICE -r $SAMPLE_RATE -f S16_LE -t raw -"
+
+  case "$INPUT_TYPE" in
+    pdf)
+      # shellcheck disable=SC2086
+      pdftotext $PAGE_ARGS "$INPUT_FILE" - | eval "$piper_cmd" | eval "$aplay_cmd"
+      ;;
+    text)
+      cat "$INPUT_FILE" | eval "$piper_cmd" | eval "$aplay_cmd"
+      ;;
+    direct)
+      echo "$INPUT_TEXT" | eval "$piper_cmd" | eval "$aplay_cmd"
+      ;;
+  esac
+
+  echo ""
+  success "Playback complete."
+}
+
+# ── Download more voices helper ───────────────────────────
+download_voices_help() {
+  echo ""
+  echo -e "  ${BOLD}${WHT}Popular voices to download:${RST}"
+  echo ""
+  echo -e "  ${DIM}# Lessac (high quality, clear)${RST}"
+  echo "  wget 'https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/lessac/high/en_US-lessac-high.onnx?download=true' -O ~/piper-voices/en_US-lessac-high.onnx"
+  echo "  wget 'https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/lessac/high/en_US-lessac-high.onnx.json?download=true' -O ~/piper-voices/en_US-lessac-high.onnx.json"
+  echo ""
+  echo -e "  ${DIM}# LibriTTS (very natural, best quality)${RST}"
+  echo "  wget 'https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/libritts_r/medium/en_US-libritts_r-medium.onnx?download=true' -O ~/piper-voices/en_US-libritts_r-medium.onnx"
+  echo "  wget 'https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/libritts_r/medium/en_US-libritts_r-medium.onnx.json?download=true' -O ~/piper-voices/en_US-libritts_r-medium.onnx.json"
+  echo ""
+}
+
+# ── Main ──────────────────────────────────────────────────
+main() {
+  clear
+  banner
+  check_deps
+
+  # Handle --help and --voices flags
+  case "${1:-}" in
+    --help|-h)
+      echo "Usage: piper-reader [--voices]"
+      echo "  --voices   Show commands to download more voices"
+      exit 0
+      ;;
+    --voices|-v)
+      download_voices_help
+      exit 0
+      ;;
+  esac
+
+  select_voice
+  select_speed
+  select_input
+  select_pages
+  speak
+
+  echo ""
+  prompt "Read another? [y/N]: "
+  read -r again
+  if [[ "$again" =~ ^[Yy]$ ]]; then
+    main
+  fi
+}
+
+main "$@"
